@@ -117,6 +117,7 @@ impl TorrentStorage for InMemoryExampleStorage {
         &mut self,
         _shared: &ManagedTorrentShared,
         _metadata: &TorrentMetadata,
+        _only_files: Option<&[usize]>,
     ) -> anyhow::Result<()> {
         Ok(())
     }

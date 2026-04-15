@@ -105,8 +105,10 @@ impl TorrentStorage for MmapFilesystemStorage {
         &mut self,
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
+        _only_files: Option<&[usize]>,
     ) -> anyhow::Result<()> {
-        self.fs.init(shared, metadata)?;
+        // This example maps every file eagerly, so initialize all backing files.
+        self.fs.init(shared, metadata, None)?;
         let mut mmaps = Vec::new();
         for (idx, file) in self.fs.opened_files.iter().enumerate() {
             let fg = file.lock_write()?;
