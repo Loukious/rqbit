@@ -134,8 +134,9 @@ impl<U: TorrentStorage> TorrentStorage for WriteThroughCacheStorage<U> {
         &mut self,
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
+        only_files: Option<&[usize]>,
     ) -> anyhow::Result<()> {
-        self.underlying.init(shared, metadata)
+        self.underlying.init(shared, metadata, only_files)
     }
 
     fn on_piece_completed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
