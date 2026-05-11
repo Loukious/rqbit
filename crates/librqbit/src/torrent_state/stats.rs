@@ -76,6 +76,7 @@ pub struct TorrentStats {
     #[serde(flatten)]
     pub state: TorrentStatsState,
     pub file_progress: Vec<u64>,
+    pub file_contiguous_bytes: Vec<u64>,
     pub error: Option<String>,
     pub progress_bytes: u64,
     pub uploaded_bytes: u64,
