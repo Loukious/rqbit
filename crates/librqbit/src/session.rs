@@ -499,6 +499,7 @@ impl Default for SessionOptions {
             bind_device_name: None,
             disable_trackers: false,
             fastresume: false,
+            fastresume_folder: None,
             persistence: None,
             peer_id: None,
             listen: None,

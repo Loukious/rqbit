@@ -263,10 +263,7 @@ impl ManagedTorrent {
         f(&mut self.locked.write().state)
     }
 
-    pub fn with_chunk_tracker<R>(
-        &self,
-        f: impl FnOnce(&ChunkTracker) -> R,
-    ) -> anyhow::Result<R> {
+    pub fn with_chunk_tracker<R>(&self, f: impl FnOnce(&ChunkTracker) -> R) -> anyhow::Result<R> {
         let g = self.locked.read();
         match &g.state {
             ManagedTorrentState::Paused(p) => Ok(f(&p.chunk_tracker)),
@@ -308,14 +305,23 @@ impl ManagedTorrent {
         backward_bytes: u64,
         forward_bytes: u64,
     ) -> anyhow::Result<crate::chunk_tracker::StreamingWindowUpdate> {
-        let metadata = self.metadata.load_full().context("metadata not available")?;
+        let metadata = self
+            .metadata
+            .load_full()
+            .context("metadata not available")?;
         let file_info = metadata
             .file_infos
             .get(file_id)
             .context("invalid file_id")?;
 
         self.with_chunk_tracker_mut(|ct| {
-            ct.update_streaming_window(file_id, file_info, current_position, backward_bytes, forward_bytes)
+            ct.update_streaming_window(
+                file_id,
+                file_info,
+                current_position,
+                backward_bytes,
+                forward_bytes,
+            )
         })
     }
 
@@ -329,10 +335,7 @@ impl ManagedTorrent {
     pub fn get_piece_bitfield(&self) -> Vec<bool> {
         self.with_chunk_tracker(|ct| {
             let have_pieces = ct.get_have_pieces();
-            have_pieces.as_slice()
-                .iter()
-                .map(|b| *b)
-                .collect()
+            have_pieces.as_slice().iter().map(|b| *b).collect()
         })
         .unwrap_or_default()
     }
@@ -354,10 +357,8 @@ impl ManagedTorrent {
 
     /// Get the number of downloaded pieces
     pub fn downloaded_pieces_count(&self) -> usize {
-        self.with_chunk_tracker(|ct| {
-            ct.get_have_pieces().as_slice().count_ones()
-        })
-        .unwrap_or(0)
+        self.with_chunk_tracker(|ct| ct.get_have_pieces().as_slice().count_ones())
+            .unwrap_or(0)
     }
 
     /// Get the current streaming window for a file

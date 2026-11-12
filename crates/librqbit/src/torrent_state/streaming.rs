@@ -228,10 +228,17 @@ impl AsyncRead for FileStream {
         // Unverified chunks can feed corrupt bytes to mpv and make timestamps jump wildly.
         use librqbit_core::constants::CHUNK_SIZE;
         let torrent_abs_pos = self.file_torrent_abs_offset + self.position;
-        let piece_verified = poll_try_io!(
-            self.torrent
-                .with_chunk_tracker(|ct| ct.is_piece_have(current.id))
-        );
+        let piece_verified = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
+            let verified = ct.is_piece_have(current.id);
+            if !verified {
+                // Completion takes the tracker write lock before waking streams.
+                // Keep the read lock until our waker is installed so completion
+                // cannot run between observing a missing piece and registration.
+                self.streams
+                    .register_waker(self.stream_id, cx.waker().clone());
+            }
+            verified
+        }));
 
         // Cap reads to the end of the current 16KB chunk so we re-check availability
         // at each chunk boundary. piece_remaining and file_remaining bound the rest.
@@ -251,9 +258,6 @@ impl AsyncRead for FileStream {
         let buf = &mut buf[..bytes_to_read];
 
         if !piece_verified {
-            self.streams
-                .register_waker(self.stream_id, cx.waker().clone());
-
             debug!(
                 stream_id = self.stream_id,
                 file_id = self.file_id,
@@ -453,3 +457,7 @@ impl FileStream {
         self.file_len
     }
 }
+
+#[cfg(test)]
+#[path = "streaming_tests.rs"]
+mod tests;

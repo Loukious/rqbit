@@ -37,6 +37,7 @@ impl TorrentStorage for Probe {
         &mut self,
         _shared: &ManagedTorrentShared,
         _metadata: &TorrentMetadata,
+        _only_files: Option<&[usize]>,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -69,11 +70,23 @@ impl TorrentStorage for Probe {
         self.completed.lock().push(piece_index.get());
         Ok(())
     }
+
+    fn file_exists(&self, file_id: usize) -> bool {
+        file_id == 1
+    }
 }
 
 // Everything a wrapper has to pass through to the storage it wraps and can't decide on
 // its own. Called from each middleware's own tests, where its private fields are.
 pub(crate) fn assert_forwards_defaults<S: TorrentStorage>(storage: &S, probe: &Probe) {
+    assert!(
+        !storage.file_exists(0),
+        "missing file was reported as existing"
+    );
+    assert!(
+        storage.file_exists(1),
+        "existing file was reported as missing"
+    );
     storage.on_piece_completed(piece(1)).unwrap();
     assert_eq!(
         *probe.completed.lock(),

@@ -134,6 +134,10 @@ impl<U: TorrentStorage> TorrentStorage for SlowStorage<U> {
     fn on_piece_completed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         self.underlying.on_piece_completed(piece_index)
     }
+
+    fn file_exists(&self, file_id: usize) -> bool {
+        self.underlying.file_exists(file_id)
+    }
 }
 
 #[cfg(test)]

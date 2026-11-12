@@ -150,6 +150,7 @@ mod tests {
         TorrentStats {
             state,
             file_progress: vec![],
+            file_contiguous_bytes: vec![],
             error: None,
             progress_bytes: 10,
             uploaded_bytes: 0,

@@ -9,7 +9,7 @@ use tracing::{debug, trace};
 use crate::{
     bitv::{BitV, BoxBitV},
     file_info::FileInfo,
-    type_aliases::{FileInfos, FilePriorities, BF, BS},
+    type_aliases::{BF, BS, FileInfos, FilePriorities},
 };
 
 pub struct ChunkTracker {
@@ -362,9 +362,7 @@ impl ChunkTracker {
         chunk_range.set(chunk_info.chunk_index as usize, true);
         trace!(
             "piece={}, chunk_info={:?}, bits={:?}",
-            piece.index,
-            chunk_info,
-            chunk_range,
+            piece.index, chunk_info, chunk_range,
         );
 
         if chunk_range.all() {
@@ -568,7 +566,7 @@ mod tests {
         bitv::BitV, chunk_tracker::HaveNeededSelected, file_info::FileInfo, type_aliases::BF,
     };
 
-    use super::{compute_chunk_have_status, ChunkTracker};
+    use super::{ChunkTracker, compute_chunk_have_status};
 
     #[test]
     fn test_compute_chunk_status() {
@@ -973,9 +971,18 @@ mod tests {
             ct.update_streaming_window(0, &file_info, position2, piece_len as u64, forward);
 
         // Streaming window updates must not prune old queued pieces.
-        assert!(ct.queue_pieces[2], "piece 2 should remain queued after seek");
-        assert!(ct.queue_pieces[3], "piece 3 should remain queued after seek");
-        assert!(ct.queue_pieces[4], "piece 4 should remain queued after seek");
+        assert!(
+            ct.queue_pieces[2],
+            "piece 2 should remain queued after seek"
+        );
+        assert!(
+            ct.queue_pieces[3],
+            "piece 3 should remain queued after seek"
+        );
+        assert!(
+            ct.queue_pieces[4],
+            "piece 4 should remain queued after seek"
+        );
 
         // Window should update and removals should remain zero.
         assert_eq!(result.window_start_piece, 6);
