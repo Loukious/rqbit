@@ -335,6 +335,22 @@ impl LivePeerState {
         }
     }
 
+    /// Cancel the request for a chunk another peer already sent, if there is one.
+    pub fn cancel_inflight_request(&mut self, chunk: &ChunkInfo) {
+        if !self.inflight_requests.remove(chunk) {
+            return;
+        }
+        let _ = self
+            .tx
+            .send(WriterRequest::Message(Message::Cancel(Request {
+                index: chunk.piece_index.get(),
+                begin: chunk.offset,
+                length: chunk.size,
+            })));
+        self.late_cancelled_request_tolerance += 1;
+        self.request_slots_changed.notify_waiters();
+    }
+
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;

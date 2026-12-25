@@ -91,7 +91,7 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
-    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
+    piece_tracker::{AcquireRequest, AcquireResult, MAX_HELPERS, PieceTracker},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -1702,7 +1702,34 @@ impl PeerHandler {
                 }
             };
 
-            for chunk in self.state.lengths.iter_chunk_infos(next) {
+            // The owner of a piece and its helpers each start at another offset
+            // and skip chunks someone already sent, so they split the piece
+            // instead of all downloading it whole. A peer that reclaimed or
+            // stole a piece continues it the same way.
+            let mut chunks: Vec<_> = self.state.lengths.iter_chunk_infos(next).collect();
+            let slot = self
+                .state
+                .lock_read("helper_slot")
+                .get_pieces()?
+                .get_inflight(next)
+                .and_then(|i| i.helpers.iter().position(|h| *h == self.addr))
+                .map_or(0, |i| i + 1);
+            let n = chunks.len();
+            chunks.rotate_left(n * slot / (MAX_HELPERS + 1));
+
+            for chunk in chunks {
+                {
+                    let g = self.state.lock_read("chunk_needed");
+                    let pieces = g.get_pieces()?;
+                    match pieces.get_inflight(next) {
+                        Some(i) if i.is_downloaded_by(self.addr) => {}
+                        // Done, or taken over: the rest is not ours to fetch.
+                        _ => break,
+                    }
+                    if pieces.chunks().is_chunk_downloaded(&chunk) {
+                        continue;
+                    }
+                }
                 let request = Request {
                     index: next.get(),
                     begin: chunk.offset,
@@ -1908,8 +1935,14 @@ impl PeerHandler {
                 };
             }
 
+            let mut others: Vec<PeerHandle> = Vec::new();
             let full_piece_download_time = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
+                if let Some(i) = g.get_pieces()?.get_inflight(chunk_info.piece_index)
+                    && i.shared
+                {
+                    others.extend(i.helpers.iter().chain([&i.peer]).filter(|p| **p != addr));
+                }
                 let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
@@ -1938,7 +1971,18 @@ impl PeerHandler {
             // It shouldn't impact perf anyway, but dropping just in case.
             drop(ppl_guard);
 
-            let full_piece_download_time = match full_piece_download_time {
+            // The other peers on a shared piece needn't send this chunk anymore. Without
+            // this they'd spend their bandwidth on data we drop. No lock is held here, the
+            // peer table comes before the state lock.
+            for other in others {
+                state
+                    .peers
+                    .with_live_mut(other, "cancel_shared_chunk", |live| {
+                        live.cancel_inflight_request(chunk_info)
+                    });
+            }
+
+            let (full_piece_download_time, shared) = match full_piece_download_time {
                 Some(t) => t,
                 None => return Ok(()),
             };
@@ -1979,8 +2023,14 @@ impl PeerHandler {
                         Ordering::Relaxed,
                     );
 
-                    // Per-peer piece counters.
-                    counters.on_piece_completed(piece_len, full_piece_download_time);
+                    // Per-peer piece counters. Helpers sped up a shared piece, so
+                    // its time would skew the average that stealing and helping
+                    // go by.
+                    if shared {
+                        counters.on_shared_piece_completed(piece_len);
+                    } else {
+                        counters.on_piece_completed(piece_len, full_piece_download_time);
+                    }
                     state.peers.reset_peer_backoff(addr);
 
                     trace!(piece = index, "successfully downloaded and verified");
@@ -1988,6 +2038,21 @@ impl PeerHandler {
                     state.on_piece_completed(chunk_info.piece_index)?;
 
                     state.transmit_haves(chunk_info.piece_index);
+                }
+                false if shared => {
+                    // Any of the peers on it may have sent the bad chunk, not
+                    // necessarily this one. Retry it without helpers, where the
+                    // disconnect below hits the right peer.
+                    warn!(
+                        id = state.shared.id,
+                        info_hash = ?state.shared.info_hash,
+                        "checksum for shared piece={} did not validate, retrying it without helpers", index
+                    );
+                    state
+                        .lock_write("mark_shared_piece_broken")
+                        .get_pieces_mut()?
+                        .mark_shared_piece_hash_failed(chunk_info.piece_index);
+                    state.new_pieces_notify.notify_waiters();
                 }
                 false => {
                     warn!(
