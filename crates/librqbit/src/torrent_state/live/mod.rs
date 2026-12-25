@@ -1472,6 +1472,10 @@ impl PeerHandler {
                         steal_info = Some((from_peer, piece));
                         Ok(Some(piece))
                     }
+                    AcquireResult::Helping(piece) => {
+                        debug!("helping with urgent piece {}", piece);
+                        Ok(Some(piece))
+                    }
                     AcquireResult::NoneAvailable => Ok(None),
                 }
             })
@@ -1846,16 +1850,23 @@ impl PeerHandler {
             // So that by the time we are done writing AND if it was the last piece,
             // we can actually checksum etc.
             // Otherwise it might get into some weird state.
+            //
+            // The lock is exclusive because an urgent piece can have several writers, its
+            // owner and helpers. Otherwise a late chunk of one could land on disk after
+            // another completed the piece and its hash was checked, and unverified bytes
+            // would be served as verified. It's taken before the state lock: whoever holds
+            // it needs the state lock to finish. Stealing takes them the other way around,
+            // but only with try_write().
             let ppl_guard = {
-                let g = state.lock_read("check_steal");
-
                 let ppl = state
                     .per_piece_locks
                     .get(piece.index as usize)
-                    .map(|l| l.read());
+                    .map(|l| l.write());
+
+                let g = state.lock_read("check_steal");
 
                 match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
-                    Some(inflight) if inflight.peer == addr => {}
+                    Some(inflight) if inflight.is_downloaded_by(addr) => {}
                     Some(inflight) => {
                         debug!(
                             "in-flight piece {} was stolen by {}, ignoring",

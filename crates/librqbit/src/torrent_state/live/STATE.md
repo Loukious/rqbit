@@ -72,7 +72,9 @@ These are **disjoint** - a piece is never in multiple states simultaneously. Thi
 
 If `inflight_requests` contains chunks for piece P, then:
 - `inflight[P].peer` should equal this peer's address
+- OR `inflight[P].helpers` should contain it (urgent stream pieces only, see `PieceTracker::acquire_piece`)
 - OR the piece was just stolen (transient state during steal)
+- OR another downloader of the piece completed it first (late chunks are dropped)
 
 ## State Transitions
 
