@@ -76,6 +76,12 @@ impl TorrentStreams {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Whether a stream was opened since the torrent was added. Players close a stream and
+    /// open the next one to seek, so what's open right now says little.
+    pub(crate) fn was_streamed(&self) -> bool {
+        self.next_stream_id.load(Ordering::Relaxed) > 0
+    }
+
     fn register_waker(&self, stream_id: StreamId, waker: Waker) {
         if let Some(mut s) = self.streams.get_mut(&stream_id) {
             let vm = s.value_mut();

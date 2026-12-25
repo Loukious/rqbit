@@ -45,7 +45,7 @@ pub mod stats;
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
@@ -91,7 +91,7 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
-    piece_tracker::{AcquireRequest, AcquireResult, MAX_HELPERS, PieceTracker},
+    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -1013,9 +1013,23 @@ impl TorrentStateLive {
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
+/// We request from a peer about as much as it sent during the last while, so that a new
+/// request waits about that long behind the earlier ones. Short once the torrent is streamed,
+/// as then the wait is what a stream sees when it needs a piece now.
+const REQUEST_QUEUE_TIME: Duration = Duration::from_secs(3);
+const REQUEST_QUEUE_TIME_STREAMED: Duration = Duration::from_secs(1);
+
+/// How many requests more than that. Lets the queue grow until the peer is busy: it at least
+/// doubles every round trip.
+const REQUEST_QUEUE_EXTRA: usize = 16;
+const REQUEST_QUEUE_EXTRA_STREAMED: usize = 4;
+
 struct PeerFlowControl {
     i_am_choked: bool,
+    /// The upper limit: ours, or what the peer said it takes.
     request_window: usize,
+    /// When the last chunks came, oldest first. Not more than `request_window`.
+    arrivals: VecDeque<Instant>,
 }
 
 impl PeerFlowControl {
@@ -1023,7 +1037,31 @@ impl PeerFlowControl {
         Self {
             i_am_choked: true,
             request_window: max_request_window,
+            arrivals: VecDeque::new(),
         }
+    }
+
+    fn on_chunk(&mut self, now: Instant) {
+        while self.arrivals.len() >= self.request_window.max(1) {
+            self.arrivals.pop_front();
+        }
+        self.arrivals.push_back(now);
+    }
+
+    /// How many requests the peer should have outstanding.
+    fn queue_len(&self, now: Instant, streamed: bool) -> usize {
+        let (queue_time, extra) = if streamed {
+            (REQUEST_QUEUE_TIME_STREAMED, REQUEST_QUEUE_EXTRA_STREAMED)
+        } else {
+            (REQUEST_QUEUE_TIME, REQUEST_QUEUE_EXTRA)
+        };
+        let recent = self
+            .arrivals
+            .iter()
+            .rev()
+            .take_while(|t| now.duration_since(**t) < queue_time)
+            .count();
+        (recent + extra).min(self.request_window)
     }
 }
 
@@ -1421,10 +1459,15 @@ impl PeerHandler {
         Ok(())
     }
 
-    /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
+    /// Acquire a piece for this peer: what a stream needs → steal (10x) → reserve → steal (3x).
+    ///
+    /// With `before`, only a piece that a stream needs before that one.
     ///
     /// Returns the piece index to download, or None if no pieces are available.
-    fn acquire_next_piece(&self) -> crate::Result<Option<ValidPieceIndex>> {
+    fn acquire_next_piece(
+        &self,
+        before: Option<ValidPieceIndex>,
+    ) -> crate::Result<Option<ValidPieceIndex>> {
         if self.is_choked() {
             debug!("we are choked, can't acquire piece");
             return Ok(None);
@@ -1440,6 +1483,7 @@ impl PeerHandler {
                 let mut g = self.state.lock_write("acquire_next_piece");
 
                 let bf = &live.bitfield;
+                let peer_latency = live.latency();
                 // Extract references to disjoint fields
                 let TorrentStateLocked {
                     pieces,
@@ -1447,10 +1491,15 @@ impl PeerHandler {
                     ..
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
-                let result = pieces.acquire_piece(AcquireRequest {
+                let mut request = AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
-                    priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
+                    peer_latency,
+                    priority_pieces: self
+                        .state
+                        .streams
+                        .iter_next_pieces(&self.state.lengths)
+                        .take_while(|p| Some(*p) != before),
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
@@ -1459,7 +1508,14 @@ impl PeerHandler {
                             .try_write()
                             .is_some()
                     },
-                });
+                };
+                let result = if before.is_some() {
+                    pieces
+                        .acquire_priority_piece(&mut request)
+                        .unwrap_or(AcquireResult::NoneAvailable)
+                } else {
+                    pieces.acquire_piece(request)
+                };
 
                 match result {
                     AcquireResult::Reserved(piece) => {
@@ -1650,7 +1706,11 @@ impl PeerHandler {
             }
         };
 
-        loop {
+        // Pieces this peer has but put aside for one that a stream needs earlier, the last one
+        // last.
+        let mut set_aside: Vec<ValidPieceIndex> = Vec::new();
+
+        'pieces: loop {
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
@@ -1682,61 +1742,62 @@ impl PeerHandler {
             update_interest(self, true)?;
             aframe!(self.wait_for_request_slot()).await;
 
-            // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
-            let next = match self.acquire_next_piece()? {
-                Some(next) => next,
-                None => {
-                    debug!("no pieces to request");
-                    match aframe!(tokio::time::timeout(
-                        // Half of default rw timeout not to race with it.
-                        Duration::from_secs(5),
-                        new_piece_notify
-                    ))
-                    .await
-                    {
-                        Ok(()) => debug!("woken up, new pieces might be available"),
-                        Err(_) => debug!("woken up by sleep timer"),
-                    }
-                    continue;
+            let next = if let Some(next) = set_aside.pop() {
+                next
+            } else if let Some(next) = self.acquire_next_piece(None)? {
+                next
+            } else {
+                debug!("no pieces to request");
+                // A stream's piece can become late, and so ours to help with, any time.
+                // Otherwise half of the default rw timeout not to race with it.
+                let retry = if self.state.streams.was_streamed() {
+                    1
+                } else {
+                    5
+                };
+                match aframe!(tokio::time::timeout(
+                    Duration::from_secs(retry),
+                    new_piece_notify
+                ))
+                .await
+                {
+                    Ok(()) => debug!("woken up, new pieces might be available"),
+                    Err(_) => debug!("woken up by sleep timer"),
                 }
+                continue;
             };
 
-            // The owner of a piece and its helpers each start at another offset
-            // and skip chunks someone already sent, so they split the piece
-            // instead of all downloading it whole. A peer that reclaimed or
-            // stole a piece continues it the same way.
-            let mut chunks: Vec<_> = self.state.lengths.iter_chunk_infos(next).collect();
-            let slot = self
-                .state
-                .lock_read("helper_slot")
-                .get_pieces()?
-                .get_inflight(next)
-                .and_then(|i| i.helpers.iter().position(|h| *h == self.addr))
-                .map_or(0, |i| i + 1);
-            let n = chunks.len();
-            chunks.rotate_left(n * slot / (MAX_HELPERS + 1));
+            loop {
+                aframe!(self.wait_for_request_slot()).await;
 
-            for chunk in chunks {
+                // A stream may need another piece more by now, e.g. after a seek. Don't finish
+                // this one first, a big piece can take a slow peer a minute.
+                if self.state.streams.was_streamed()
+                    && let Some(urgent) = self.acquire_next_piece(Some(next))?
                 {
-                    let g = self.state.lock_read("chunk_needed");
-                    let pieces = g.get_pieces()?;
-                    match pieces.get_inflight(next) {
-                        Some(i) if i.is_downloaded_by(self.addr) => {}
-                        // Done, or taken over: the rest is not ours to fetch.
-                        _ => break,
-                    }
-                    if pieces.chunks().is_chunk_downloaded(&chunk) {
-                        continue;
-                    }
+                    set_aside.extend([next, urgent]);
+                    continue 'pieces;
                 }
+                let latency = self
+                    .state
+                    .peers
+                    .with_live(handle, |l| l.latency())
+                    .flatten();
+                let Some(chunk) = self
+                    .state
+                    .lock_write("next_chunk")
+                    .get_pieces_mut()?
+                    .next_chunk(next, handle, latency)
+                else {
+                    // All requested, or done, or taken over.
+                    break;
+                };
                 let request = Request {
                     index: next.get(),
                     begin: chunk.offset,
                     length: chunk.size,
                 };
-
-                aframe!(self.wait_for_request_slot()).await;
 
                 self.state
                     .ratelimits
@@ -1760,19 +1821,9 @@ impl PeerHandler {
                     }) {
                     Some(true) => {}
                     Some(false) => {
-                        // This request was already in-flight for this peer for this chunk.
-                        // This might happen in theory, but not very likely.
-                        //
-                        // Example:
-                        // someone stole a piece from us, and then died, the piece became "needed" again, and we reserved it
-                        // all before the piece request was processed by us.
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            addr = ?self.addr,
-                            "we already requested {:?} previously",
-                            chunk
-                        );
+                        // Another peer was asked after us and is late too. Ours is still on
+                        // its way, or a steal and a peer's death gave the piece back to us.
+                        debug!(?chunk, "we already requested this chunk");
                         continue;
                     }
                     // peer died
@@ -1828,6 +1879,8 @@ impl PeerHandler {
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
         self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
+        // Before the request is removed below, which wakes the requester.
+        self.lock_flow_control("on_chunk").on_chunk(Instant::now());
 
         let should_process = self
             .state
@@ -2144,9 +2197,10 @@ impl PeerHandler {
     }
 
     fn can_send_request(&self) -> bool {
+        let streamed = self.state.streams.was_streamed();
         let (i_am_choked, request_window) = {
             let flow = self.lock_flow_control("can_send_request");
-            (flow.i_am_choked, flow.request_window)
+            (flow.i_am_choked, flow.queue_len(Instant::now(), streamed))
         };
 
         if i_am_choked {

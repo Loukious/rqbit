@@ -72,7 +72,7 @@ These are **disjoint** - a piece is never in multiple states simultaneously. Thi
 
 If `inflight_requests` contains chunks for piece P, then:
 - `inflight[P].peer` should equal this peer's address
-- OR `inflight[P].helpers` should contain it (urgent stream pieces only, see `PieceTracker::acquire_piece`)
+- OR `inflight[P].helpers` should contain it (see "Shared Pieces")
 - OR the piece was just stolen (transient state during steal)
 - OR another downloader of the piece completed it first (late chunks are dropped)
 
@@ -85,13 +85,14 @@ QUEUED → IN_FLIGHT → COMPLETED
 ```
 
 1. `PieceTracker::acquire_piece()`:
-   - Finds piece in `queue_pieces` (or steals from slow peer)
+   - Finds piece a stream needs, or piece in `queue_pieces` (or steals from slow peer)
    - Calls `chunks.reserve_needed_piece(p)` → clears `queue_pieces[p] = false`
    - Inserts into `inflight[p] = (peer, now)`
    - Returns `AcquireResult::Reserved(p)` or `AcquireResult::Stolen { piece, from_peer }`
 
 2. Chunk requesting:
-   - For each chunk in piece, insert into `inflight_requests`
+   - `PieceTracker::next_chunk(piece, peer)` returns the chunks one by one and notes who was asked and when
+   - Insert each into `inflight_requests`
    - Send Request message to peer
 
 3. Data arrival (`on_incoming_piece`):
@@ -103,6 +104,19 @@ QUEUED → IN_FLIGHT → COMPLETED
    - `PieceTracker::take_inflight(piece)` → removes from `inflight`
    - Hash check passes: `PieceTracker::mark_piece_hash_ok(piece)` → sets `have[p] = true`
    - Hash check fails: `PieceTracker::mark_piece_hash_failed(piece)` → sets `queue_pieces[p] = true`
+
+### Shared Pieces
+
+Several peers can be on a piece that a stream needs: its owner (`inflight[p].peer`) and `inflight[p].helpers`. `acquire_priority_piece()` walks the pieces the streams need in order. A peer reserves the first free one, or joins one that has a chunk to request for it (`AcquireResult::Helping`):
+- The first pieces (`URGENT_PIECES`, `URGENT_BYTES`) can be joined right away, the others of the window after `SHARE_AFTER`.
+- `next_chunk()` gives each peer a chunk that nobody was asked for, so they split the piece.
+- A chunk that is late is requested from one more peer. The earlier request stays valid. When the chunk arrives, it's cancelled at the other peers on the piece.
+
+A stream never takes a piece away from a peer, except one that failed its hash check when shared (`no_helpers`) and got no data for `STALLED_AFTER`. Requests wait in the queue of a peer, and moving a piece starts that wait over: with more waiting than the time to call a piece late, pieces moved forever and none completed.
+
+For the same reason the queue is short. We request about as much as the peer sent in the last second (3 s if the torrent was never streamed), see `PeerFlowControl::queue_len()`.
+
+A peer that is requesting a piece puts it aside for one that a stream needs earlier, e.g. after a seek, and continues it later. It stays the owner.
 
 ### Piece Stealing Flow
 
