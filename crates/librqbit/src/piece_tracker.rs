@@ -104,6 +104,9 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    /// Complete pieces whose hash is being checked: neither in-flight nor have, and not
+    /// to be handed to another peer meanwhile.
+    checking: HashSet<ValidPieceIndex>,
 }
 
 impl PieceTracker {
@@ -114,6 +117,7 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            checking: HashSet::new(),
         }
     }
 
@@ -133,7 +137,8 @@ impl PieceTracker {
     /// need to be put back in the queue so they can be re-downloaded on resume.
     pub fn into_chunks(mut self) -> ChunkTracker {
         // Requeue all in-flight pieces so they'll be re-downloaded on resume
-        for piece in self.inflight.into_keys() {
+        // Likewise the ones being checked: the result has nowhere to go after a pause.
+        for piece in self.inflight.into_keys().chain(self.checking) {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
@@ -174,7 +179,7 @@ impl PieceTracker {
             .min(HELP_AFTER_MAX);
         let mut needed = 0;
         for piece in &mut req.priority_pieces {
-            if self.chunks.is_piece_have(piece) {
+            if self.chunks.is_piece_have(piece) || self.checking.contains(&piece) {
                 continue;
             }
             let urgent = needed < URGENT_PIECES;
@@ -213,7 +218,10 @@ impl PieceTracker {
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
         {
-            if self.chunks.is_piece_have(piece) || self.inflight.contains_key(&piece) {
+            if self.chunks.is_piece_have(piece)
+                || self.inflight.contains_key(&piece)
+                || self.checking.contains(&piece)
+            {
                 continue;
             }
             if (req.peer_has_piece)(piece) {
@@ -297,19 +305,23 @@ impl PieceTracker {
     ///
     /// Returns download duration if piece was in-flight.
     /// Note: Does NOT mark the piece as downloaded - caller should do hash check
-    /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
+    /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`. No peer gets
+    /// the piece until then.
     pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
         let inflight = self.inflight.remove(&piece)?;
+        self.checking.insert(piece);
         Some(inflight.started.elapsed())
     }
 
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+        self.checking.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
     /// Mark piece as failed after hash verification failure - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
+        self.checking.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
@@ -1042,5 +1054,35 @@ mod tests {
         let info = tracker.get_inflight(index(0)).unwrap();
         assert_eq!(info.peer, peer(4));
         assert_eq!(info.helpers, [peer(2), peer(3)]);
+    }
+
+    #[test]
+    fn a_piece_being_hashed_is_not_handed_out() {
+        let file_infos = make_test_file_infos(1);
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let complete = |tracker: &mut PieceTracker| {
+            assert!(matches!(
+                acquire(tracker, peer(1), &[0], &file_infos),
+                AcquireResult::Reserved(_)
+            ));
+            let data = vec![0u8; 16384];
+            assert!(matches!(
+                tracker.mark_chunk_downloaded(&Piece::from_data(0, 0, data.as_slice())),
+                Some(ChunkMarkingResult::Completed)
+            ));
+            tracker.take_inflight(index(0)).unwrap();
+            let result = acquire(tracker, peer(2), &[0], &file_infos);
+            assert!(matches!(result, AcquireResult::NoneAvailable), "{result:?}");
+        };
+
+        complete(&mut tracker);
+        tracker.mark_piece_hash_failed(index(0));
+        // A failed piece is available again, and so is one interrupted by a pause.
+        complete(&mut tracker);
+        let mut tracker = PieceTracker::new(tracker.into_chunks());
+        complete(&mut tracker);
+        tracker.mark_piece_hash_ok(index(0));
+        assert!(!tracker.is_inflight(index(0)));
+        assert!(tracker.chunks().is_piece_have(index(0)));
     }
 }
