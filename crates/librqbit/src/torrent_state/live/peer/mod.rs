@@ -250,6 +250,14 @@ impl Peer {
 }
 
 #[derive(Debug)]
+struct RequestState {
+    at: Instant,
+    // The peer choked us after we sent it, so it most likely dropped it. It doesn't take a
+    // place in the queue and can be sent again. The data is still welcome if it comes.
+    dropped: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct LivePeerState {
     #[allow(dead_code)]
     peer_id: Id20,
@@ -268,12 +276,12 @@ pub(crate) struct LivePeerState {
     pub seeder: bool,
 
     // When the peer sends us data this is used to track if we asked for it.
-    inflight_requests: HashMap<InflightRequest, Instant>,
+    inflight_requests: HashMap<InflightRequest, RequestState>,
 
     // How long the peer normally takes to send a chunk after we requested it (a moving average).
     latency: Option<Duration>,
 
-    // Bounded tolerance for chunks that arrive after we cancel requests.
+    // Bounded tolerance for chunks that arrive after we cancel requests, or the peer choked us.
     // This is intentionally approximate: we track a count instead of storing every
     // canceled chunk, so a peer is not disconnected for racing our cancel messages.
     late_cancelled_request_tolerance: u32,
@@ -321,19 +329,43 @@ impl LivePeerState {
     }
 
     pub fn requested_inflight_count(&self) -> usize {
-        self.inflight_requests.len()
+        self.inflight_requests
+            .values()
+            .filter(|r| !r.dropped)
+            .count()
+    }
+
+    /// The peer choked us, which cancels what we requested.
+    pub fn on_choked(&mut self) {
+        self.inflight_requests.retain(|_, r| !r.dropped);
+        for r in self.inflight_requests.values_mut() {
+            r.dropped = true;
+        }
+        // If it didn't drop them, the data of each may come once more than we account for: when
+        // we request it again, or after the next choke forgot about it.
+        self.late_cancelled_request_tolerance = self
+            .late_cancelled_request_tolerance
+            .saturating_add(self.inflight_requests.len().try_into().unwrap_or(u32::MAX));
     }
 
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
         self.inflight_requests
-            .insert(chunk, Instant::now())
-            .is_none()
+            .insert(
+                chunk,
+                RequestState {
+                    at: Instant::now(),
+                    dropped: false,
+                },
+            )
+            .is_none_or(|previous| previous.dropped)
     }
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
-        if let Some(requested) = self.inflight_requests.remove(chunk) {
-            let took = requested.elapsed();
-            self.latency = Some(self.latency.map_or(took, |l| (l * 7 + took) / 8));
+        if let Some(request) = self.inflight_requests.remove(chunk) {
+            if !request.dropped {
+                let took = request.at.elapsed();
+                self.latency = Some(self.latency.map_or(took, |l| (l * 7 + took) / 8));
+            }
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -400,4 +432,36 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod tests {
+    use librqbit_core::lengths::Lengths;
+
+    use super::*;
+
+    #[test]
+    fn a_peer_may_send_what_we_requested_before_and_after_it_choked_us() {
+        let lengths = Lengths::new(32768, 32768).unwrap();
+        let piece = lengths.validate_piece_index(0).unwrap();
+        let chunks: Vec<_> = lengths.iter_chunk_infos(piece).collect();
+        let (tx, _rx) = unbounded_channel();
+        let mut live = LivePeerState::new(Id20::default(), tx, false, ConnectionKind::Tcp);
+        for chunk in &chunks {
+            assert!(live.add_inflight_request(*chunk));
+        }
+        live.on_choked();
+        assert_eq!(live.requested_inflight_count(), 0);
+        assert!(live.add_inflight_request(chunks[0]));
+        assert_eq!(live.requested_inflight_count(), 1);
+
+        let mut receive = |i: usize| live.remove_inflight_request(&chunks[i]);
+        use RemoveInflightRequestResult::*;
+        assert!(matches!(receive(0), Expected));
+        assert!(matches!(receive(0), LateCanceled));
+        // Not requested again, but useful.
+        assert!(matches!(receive(1), Expected));
+        assert!(matches!(receive(1), LateCanceled));
+        assert!(matches!(receive(1), Unexpected));
+    }
 }

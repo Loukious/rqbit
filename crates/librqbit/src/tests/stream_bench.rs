@@ -26,7 +26,12 @@ use tokio::{
 
 use crate::{
     AddTorrent, AddTorrentOptions, ConnectionOptions, CreateTorrentOptions, Session,
-    SessionOptions, create_torrent, spawn_utils::BlockingSpawner, torrent_state::FileStream,
+    SessionOptions, create_torrent,
+    spawn_utils::BlockingSpawner,
+    torrent_state::{
+        FileStream,
+        live::peer::stats::snapshot::{PeerStatsFilter, PeerStatsFilterState},
+    },
 };
 
 use super::fake_peer::{be32, handshake_bytes, peer_id};
@@ -144,8 +149,16 @@ async fn serve(
             }
             _ = tokio::time::sleep_until(turn), if choke => {
                 choked = !choked;
-                queue.clear();
-                turn += Duration::from_secs(if choked { 2 } else { 3 });
+                // Some peers unchoke soon, and still send what was requested before.
+                let keeps = n % 4 == 1;
+                if !keeps {
+                    queue.clear();
+                }
+                turn += match (choked, keeps) {
+                    (false, _) => Duration::from_secs(3),
+                    (true, false) => Duration::from_secs(2),
+                    (true, true) => Duration::from_millis(100),
+                };
                 wr.write_all(&[0, 0, 0, 1, u8::from(!choked)]).await?;
             }
             _ = tokio::time::sleep_until(due.unwrap_or(busy)), if due.is_some() => {
@@ -183,7 +196,8 @@ struct Scenario {
     bulk_before: Duration,
     /// Open each stream after the previous one is done, like a player that seeks.
     seek: bool,
-    /// Every seeder chokes the client for 2 s after serving it for 3 s, dropping its requests.
+    /// Every seeder chokes the client for 2 s after serving it for 3 s and drops its
+    /// requests, or some for a moment without dropping them.
     choke: bool,
 }
 
@@ -564,6 +578,11 @@ async fn run_scenario(s: &Scenario) -> anyhow::Result<Vec<ReadStats>> {
     for t in tasks {
         results.push(t.await?);
     }
+    // Good peers must not be disconnected.
+    let snapshot = live.per_peer_stats_snapshot(PeerStatsFilter {
+        state: PeerStatsFilterState::All,
+    });
+    let errors: u32 = snapshot.peers.values().map(|p| p.counters.errors).sum();
     let mut line = format!("BENCH {:<20}", s.name);
     for r in &results {
         line += &r.to_string();
@@ -584,7 +603,7 @@ async fn run_scenario(s: &Scenario) -> anyhow::Result<Vec<ReadStats>> {
         bad += usize::from(*have && on_disk.get(r.clone()) != Some(&content[r]));
     }
     line += &format!(
-        " | sent {:.1}MiB for {:.1}MiB verified, {} steals",
+        " | sent {:.1}MiB for {:.1}MiB verified, {} steals, {errors} peer errors",
         served as f64 / MIB as f64,
         have as f64 / MIB as f64,
         live.stats_snapshot().peer_stats.steals,
@@ -592,6 +611,8 @@ async fn run_scenario(s: &Scenario) -> anyhow::Result<Vec<ReadStats>> {
     println!("{line}");
     session.stop().await;
     assert_eq!(bad, 0, "verified pieces are corrupt on disk");
+    let corrupt_peers = s.late.iter().any(|rate| rate % 2 == 1);
+    assert!(errors == 0 || corrupt_peers, "{errors} peer errors");
     Ok(results)
 }
 
@@ -632,6 +653,28 @@ async fn a_stream_on_a_busy_swarm_is_not_starved() -> anyhow::Result<()> {
     for r in results {
         let done = r.done.context("stream didn't finish")?;
         assert!(done < Duration::from_secs(12), "took {done:?}");
+    }
+    Ok(())
+}
+
+/// The requests a peer drops when it chokes us used to take up its queue forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_that_choke_are_used_again() -> anyhow::Result<()> {
+    let results = run_scenario(&Scenario {
+        name: "small_choking_swarm",
+        file_len: 64 * MIB,
+        piece_len: 256 * 1024,
+        late: &[MB; 4],
+        streams: &[40],
+        read: 8 * MIB,
+        bulk_before: Duration::from_secs(6),
+        choke: true,
+        ..SCENARIO
+    })
+    .await?;
+    for r in results {
+        let done = r.done.context("stream didn't finish")?;
+        assert!(done < Duration::from_secs(20), "took {done:?}");
     }
     Ok(())
 }

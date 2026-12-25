@@ -118,6 +118,12 @@ For the same reason the queue is short. We request about as much as the peer sen
 
 A peer that is requesting a piece puts it aside for one that a stream needs earlier, e.g. after a seek, and continues it later. It stays the owner.
 
+### Choke Flow
+
+A peer that chokes us drops our requests. `on_i_am_choked()`:
+- `LivePeerState::on_choked()`: they don't count for its queue anymore. If the data comes nevertheless, it's used, and a second copy of it is ignored.
+- `PieceTracker::forget_requests_of(peer)`: any peer on the piece can request the chunks. The peer itself does once it's unchoked, if nobody else did (`dropped_requests`).
+
 ### Piece Stealing Flow
 
 ```

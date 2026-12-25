@@ -1813,6 +1813,14 @@ impl PeerHandler {
 
                 aframe!(self.wait_for_request_slot()).await;
 
+                if self.is_choked() {
+                    // The peer would drop it. Someone else, or this peer later, gets the chunk.
+                    if let Some(pieces) = self.state.lock_write("choked").pieces.as_mut() {
+                        pieces.forget_requests_of(handle);
+                    }
+                    continue;
+                }
+
                 match self
                     .state
                     .peers
@@ -1843,6 +1851,12 @@ impl PeerHandler {
 
     fn on_i_am_choked(&self) {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
+        self.state
+            .peers
+            .with_live_mut(self.addr, "on_choked", |live| live.on_choked());
+        if let Some(pieces) = self.state.lock_write("on_choked").pieces.as_mut() {
+            pieces.forget_requests_of(self.addr);
+        }
         self.notify_request_slots_changed();
     }
 

@@ -80,6 +80,8 @@ pub struct InflightPiece {
     pub shared: bool,
     /// By chunk index. None if no peer that's still there was asked.
     requests: Vec<Option<ChunkRequest>>,
+    /// Some were requested and have to be again. The peers on the piece may be through with it.
+    dropped_requests: bool,
 }
 
 impl InflightPiece {
@@ -93,6 +95,7 @@ impl InflightPiece {
         for r in &mut self.requests {
             if r.is_some_and(|r| r.peer == peer) {
                 *r = None;
+                self.dropped_requests = true;
             }
         }
     }
@@ -225,12 +228,14 @@ impl PieceTracker {
             return result;
         }
 
-        // 3. A piece it's on already, if chunks of it aren't requested anymore, as a peer left
-        // or is late. Nobody else may be there to do it.
+        // 3. A piece it's on already, if chunks of it aren't requested anymore, as a peer left,
+        // is late or choked us. Nobody else may be there to do it.
         if let Some(piece) = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.shared && info.is_downloaded_by(req.peer))
+            .filter(|(_, info)| {
+                (info.shared || info.dropped_requests) && info.is_downloaded_by(req.peer)
+            })
             .map(|(p, _)| *p)
             .find(|p| {
                 self.chunk_to_request(*p, req.peer, req.peer_latency)
@@ -396,6 +401,7 @@ impl PieceTracker {
                 shared: false,
                 started: Instant::now(),
                 last_progress: Instant::now(),
+                dropped_requests: false,
                 requests: vec![None; self.chunks.get_lengths().chunks_per_piece(piece) as usize],
             },
         );
@@ -497,6 +503,14 @@ impl PieceTracker {
         self.checking.remove(&piece);
         self.no_helpers.insert(piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
+    }
+
+    /// The peer dropped what we requested (it choked us). It stays on its pieces, but any peer
+    /// on them can request the chunks now.
+    pub fn forget_requests_of(&mut self, peer: PeerHandle) {
+        for info in self.inflight.values_mut() {
+            info.forget_requests_of(peer);
+        }
     }
 
     /// Release all pieces owned by a peer (on peer death).
@@ -1295,6 +1309,20 @@ mod tests {
         assert_eq!(tracker.release_pieces_owned_by(peer(2)), 1);
         assert_reserved(acquire(&mut tracker, peer(3), &[], &fi), 0);
         assert_eq!(request_all(&mut tracker, 0, peer(3)), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn chunks_a_peer_dropped_when_it_choked_us_are_requested_again() {
+        let (mut tracker, fi) = tracker_with_chunks(1);
+        acquire(&mut tracker, peer(1), &[], &fi);
+        request_all(&mut tracker, 0, peer(1));
+        receive(&mut tracker, 0, 0);
+        let r = acquire(&mut tracker, peer(1), &[], &fi);
+        assert!(matches!(r, AcquireResult::NoneAvailable), "{r:?}");
+        tracker.forget_requests_of(peer(1));
+        assert_helping(acquire(&mut tracker, peer(1), &[], &fi), 0);
+        assert_eq!(request_all(&mut tracker, 0, peer(1)), [1, 2, 3]);
+        assert!(!tracker.get_inflight(index(0)).unwrap().shared);
     }
 
     #[test]
