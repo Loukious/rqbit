@@ -315,15 +315,44 @@ pub fn parse_upnp_discover_response(
     })
 }
 
+/// The address of the interface that leads to the internet. Connecting a UDP socket sends nothing.
+fn internet_facing_ip() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(8, 8, 8, 8), 53)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+/// Without an address the OS picks the interface for multicast, and that's not always the one
+/// with the router: Windows prefers an unplugged ethernet port or a virtual adapter over WiFi.
+/// So search from the internet facing one too. The OS' choice still helps e.g. behind a VPN.
 pub async fn discover_once(
     tx: &UnboundedSender<UpnpDiscoverResponse>,
     kind: &str,
     timeout: Duration,
     bind_device: Option<&BindDevice>,
 ) -> anyhow::Result<()> {
+    let from_default = discover_from(tx, kind, timeout, bind_device, Ipv4Addr::UNSPECIFIED);
+    let Some(ip) = internet_facing_ip().filter(|_| bind_device.is_none()) else {
+        return from_default.await;
+    };
+    let from_ip = discover_from(tx, kind, timeout, None, ip);
+    let (default, ip) = tokio::join!(from_default, from_ip);
+    default.or(ip)
+}
+
+async fn discover_from(
+    tx: &UnboundedSender<UpnpDiscoverResponse>,
+    kind: &str,
+    timeout: Duration,
+    bind_device: Option<&BindDevice>,
+    from: Ipv4Addr,
+) -> anyhow::Result<()> {
     // TODO: do we need IPv6 support here? I can't test it, don't have the hardware for it (router / IPv6 provider).
     let socket = UdpSocket::bind_udp(
-        (Ipv4Addr::UNSPECIFIED, 0).into(),
+        (from, 0).into(),
         librqbit_dualstack_sockets::BindOpts {
             device: bind_device,
             ..Default::default()
