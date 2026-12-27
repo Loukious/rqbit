@@ -2,7 +2,7 @@ pub mod initializing;
 pub mod live;
 pub mod paused;
 pub mod stats;
-mod streaming;
+pub(crate) mod streaming;
 pub mod utils;
 
 use std::collections::HashSet;

@@ -1,16 +1,18 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::SeekFrom,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
 use dashmap::DashMap;
+use parking_lot::RwLock;
 
 use librqbit_core::lengths::{CurrentPiece, Lengths, ValidPieceIndex};
 use tokio::io::{AsyncRead, AsyncSeek};
@@ -25,6 +27,10 @@ type StreamId = usize;
 // 32 mb lookahead by default.
 const PER_STREAM_BUF_DEFAULT: u64 = 32 * 1024 * 1024;
 
+/// A stream that waits inside a part that is wanted last still gets this much of it, once
+/// everything else in its window is there. So a wrong guess delays it, but never stops it.
+const LAST_BUT_NEXT: u64 = 8 * 1024 * 1024;
+
 struct StreamState {
     file_id: usize,
     file_len: u64,
@@ -38,15 +44,27 @@ impl StreamState {
         lengths.compute_current_piece(self.position, self.file_abs_offset)
     }
 
-    fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+    /// `last` has the pieces wanted last, sorted. The window reaches as much further as they
+    /// take of it, so what comes after them is there in time.
+    fn queue<'a>(
+        &self,
+        lengths: &'a Lengths,
+        last: &'a [Range<u32>],
+    ) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
         let file_end = self.file_abs_offset + self.file_len;
         let start = self.file_abs_offset + self.position.min(self.file_len);
         let urgent_end = start.saturating_add(PER_STREAM_BUF_DEFAULT).min(file_end);
 
         let dpl = lengths.default_piece_length() as u64;
         let start_id: u32 = (start / dpl).try_into().unwrap();
-        let urgent_end_id: u32 = urgent_end.div_ceil(dpl).try_into().unwrap();
+        let mut urgent_end_id: u32 = urgent_end.div_ceil(dpl).try_into().unwrap();
         let file_end_id: u32 = file_end.div_ceil(dpl).try_into().unwrap();
+        for range in last {
+            if range.start < urgent_end_id && range.end > start_id {
+                let skipped = range.end - range.start.max(start_id);
+                urgent_end_id = urgent_end_id.saturating_add(skipped).min(file_end_id);
+            }
+        }
 
         // Also prefetch the last ~2MB of the file (MKV seek table) so mpv can
         // read it in parallel with the container header instead of sequentially.
@@ -58,17 +76,57 @@ impl StreamState {
         // Priority order:
         //   1. The normal 32 MiB playback window for fast startup and low seek latency.
         //   2. The container tail, useful for MKV/MP4 metadata and seeks.
-        let urgent = (start_id..urgent_end_id).filter_map(|i| lengths.validate_piece_index(i));
+        //   3. Where it is right now, if that is wanted last.
+        let urgent = (start_id..urgent_end_id)
+            .filter(|i| !is_within(last, *i))
+            .filter_map(|i| lengths.validate_piece_index(i));
         let tail = (tail_start_id..tail_end_id).filter_map(|i| lengths.validate_piece_index(i));
 
-        urgent.chain(tail)
+        let here_end = (start + LAST_BUT_NEXT).min(file_end).div_ceil(dpl);
+        let here_end_id: u32 = here_end.try_into().unwrap();
+        let here = (start_id..here_end_id)
+            .take_while(|i| is_within(last, *i))
+            .filter_map(|i| lengths.validate_piece_index(i));
+
+        urgent.chain(tail).chain(here)
     }
+}
+
+pub(crate) fn is_within(ranges: &[Range<u32>], piece: u32) -> bool {
+    ranges.iter().any(|range| range.contains(&piece))
+}
+
+/// The pieces that lie completely within these parts of the torrent, sorted and without overlaps.
+fn whole_pieces(parts: impl Iterator<Item = Range<u64>>, piece_len: u64) -> Vec<Range<u32>> {
+    let mut pieces: Vec<Range<u32>> = parts
+        .filter_map(|part| {
+            let start = part.start.div_ceil(piece_len).try_into().ok()?;
+            let end = (part.end / piece_len).try_into().ok()?;
+            (start < end).then_some(start..end)
+        })
+        .collect();
+    pieces.sort_by_key(|range| range.start);
+    pieces.dedup_by(|next, before| {
+        let touches = next.start <= before.end;
+        if touches {
+            before.end = before.end.max(next.end);
+        }
+        touches
+    });
+    pieces
+}
+
+struct WantedLast {
+    pieces: Vec<Range<u32>>,
+    until: Instant,
 }
 
 #[derive(Default)]
 pub(crate) struct TorrentStreams {
     next_stream_id: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
+    /// By file, what the player is going to skip.
+    wanted_last: RwLock<HashMap<usize, WantedLast>>,
 }
 
 impl TorrentStreams {
@@ -82,6 +140,20 @@ impl TorrentStreams {
         self.next_stream_id.load(Ordering::Relaxed) > 0
     }
 
+    /// The pieces to download after all others, sorted.
+    pub(crate) fn wanted_last(&self) -> Vec<Range<u32>> {
+        let now = Instant::now();
+        let mut pieces: Vec<_> = self
+            .wanted_last
+            .read()
+            .values()
+            .filter(|last| last.until > now)
+            .flat_map(|last| last.pieces.iter().cloned())
+            .collect();
+        pieces.sort_by_key(|range| range.start);
+        pieces
+    }
+
     fn register_waker(&self, stream_id: StreamId, waker: Waker) {
         if let Some(mut s) = self.streams.get_mut(&stream_id) {
             let vm = s.value_mut();
@@ -93,6 +165,7 @@ impl TorrentStreams {
     pub(crate) fn iter_next_pieces<'a>(
         &'a self,
         lengths: &'a Lengths,
+        last: &'a [Range<u32>],
     ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
         struct Interleave<I> {
             all: VecDeque<I>,
@@ -112,7 +185,11 @@ impl TorrentStreams {
             }
         }
 
-        let mut all: Vec<_> = self.streams.iter().map(|s| s.queue(lengths)).collect();
+        let mut all: Vec<_> = self
+            .streams
+            .iter()
+            .map(|s| s.queue(lengths, last))
+            .collect();
 
         // Shuffle to decrease determinism and make queueing fairer.
         use rand::seq::SliceRandom;
@@ -395,6 +472,40 @@ impl ManagedTorrent {
         // TODO: would be nice to remove locking
         self.with_chunk_tracker(|ct| ct.is_file_finished(&metadata.file_infos[file_id]))
             .unwrap_or(false)
+    }
+
+    /// Download these parts of a file after everything else, because the player is going to
+    /// skip them. Only pieces that lie completely within a part count. It replaces what was
+    /// set before for the file, and ends by itself, so that a player that is gone has no
+    /// influence. Returns how many pieces that are.
+    pub fn download_last(
+        &self,
+        file_id: usize,
+        parts: &[Range<u64>],
+        valid_for: Duration,
+    ) -> anyhow::Result<usize> {
+        let metadata = self
+            .metadata
+            .load_full()
+            .context("torrent metadata is not resolved")?;
+        let file = metadata.file_infos.get(file_id).context("invalid file")?;
+        let pieces = whole_pieces(
+            parts.iter().map(|part| {
+                let end = part.end.min(file.len);
+                file.offset_in_torrent + part.start.min(end)..file.offset_in_torrent + end
+            }),
+            metadata.lengths().default_piece_length() as u64,
+        );
+        let count = pieces.iter().map(|range| range.len()).sum();
+        let streams = self.streams()?;
+        let mut wanted_last = streams.wanted_last.write();
+        if pieces.is_empty() {
+            wanted_last.remove(&file_id);
+        } else {
+            let until = Instant::now() + valid_for;
+            wanted_last.insert(file_id, WantedLast { pieces, until });
+        }
+        Ok(count)
     }
 
     pub async fn stream(self: Arc<Self>, file_id: usize) -> anyhow::Result<FileStream> {

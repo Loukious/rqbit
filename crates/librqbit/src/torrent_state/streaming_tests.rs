@@ -338,3 +338,83 @@ async fn stream_reads_completed_piece_without_waiting_and_respects_chunk_boundar
     fixture.session.stop().await;
     Ok(())
 }
+
+const MIB: u64 = 1024 * 1024;
+
+fn queued(position: u64, last: &[Range<u32>]) -> Vec<u32> {
+    // 1 MiB pieces, so that a piece index is a position in MiB.
+    let len = 200 * MIB;
+    let lengths = Lengths::new(len, MIB as u32).unwrap();
+    let stream = StreamState {
+        file_id: 0,
+        file_len: len,
+        file_abs_offset: 0,
+        position,
+        waker: None,
+    };
+    stream.queue(&lengths, last).map(|p| p.get()).collect()
+}
+
+#[test]
+fn a_stream_looks_past_what_is_wanted_last() {
+    let plain: Vec<u32> = (10..42).chain(198..200).collect();
+    assert_eq!(queued(10 * MIB, &[]), plain);
+    // Behind the stream or out of its reach.
+    assert_eq!(queued(10 * MIB, &[0..10, 60..90]), plain);
+    // As much as before, but after the part, and nothing of the part.
+    let past: Vec<u32> = (10..20).chain(50..72).chain(198..200).collect();
+    assert_eq!(queued(10 * MIB, &[20..50]), past);
+    // The next part comes into reach by it.
+    let both: Vec<u32> = (10..20)
+        .chain(50..55)
+        .chain(65..82)
+        .chain(198..200)
+        .collect();
+    assert_eq!(queued(10 * MIB, &[20..50, 55..65]), both);
+    // Waiting inside the part: what comes after it, then a bit of the part.
+    let inside: Vec<u32> = (50..82).chain(198..200).chain(30..38).collect();
+    assert_eq!(queued(30 * MIB, &[20..50]), inside);
+    // Up to the end. The container's index is still needed.
+    let end: Vec<u32> = (170..180).chain(198..200).collect();
+    assert_eq!(queued(170 * MIB, &[180..200]), end);
+}
+
+#[test]
+fn only_whole_pieces_are_wanted_last() {
+    let pieces = |parts: &[Range<u64>]| whole_pieces(parts.iter().cloned(), 100);
+    assert_eq!(pieces(&[50..450]), vec![1..4]);
+    assert_eq!(pieces(&[100..200, 101..299]), vec![1..2]);
+    assert_eq!(pieces(&[500..900, 0..300, 200..400]), vec![0..4, 5..9]);
+    assert_eq!(
+        pieces(&[Range {
+            start: 300,
+            end: 100
+        }]),
+        vec![]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_wanted_last_are_replaced_and_expire() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let file = FILE_LEN as u64;
+    let piece = PIECE_LEN as u64;
+    let hour = Duration::from_secs(3600);
+    let last = || fixture.handle.streams().unwrap().wanted_last();
+    assert_eq!(
+        fixture.handle.download_last(0, &[piece..file * 9], hour)?,
+        1
+    );
+    assert_eq!(last(), vec![1..2]);
+    assert_eq!(fixture.handle.download_last(0, &[0..piece], hour)?, 1);
+    assert_eq!(last(), vec![0..1]);
+    assert_eq!(fixture.handle.download_last(0, &[], hour)?, 0);
+    assert_eq!(last(), vec![]);
+    fixture
+        .handle
+        .download_last(0, &[0..piece], Duration::ZERO)?;
+    assert_eq!(last(), vec![]);
+    assert!(fixture.handle.download_last(1, &[0..piece], hour).is_err());
+    fixture.session.stop().await;
+    Ok(())
+}
