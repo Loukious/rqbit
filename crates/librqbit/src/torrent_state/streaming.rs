@@ -4,7 +4,7 @@ use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
     time::{Duration, Instant},
@@ -127,6 +127,8 @@ pub(crate) struct TorrentStreams {
     streams: DashMap<StreamId, StreamState>,
     /// By file, what the player is going to skip.
     wanted_last: RwLock<HashMap<usize, WantedLast>>,
+    /// Leave everything alone that isn't in the window of a stream.
+    only_windows: AtomicBool,
 }
 
 impl TorrentStreams {
@@ -138,6 +140,10 @@ impl TorrentStreams {
     /// open the next one to seek, so what's open right now says little.
     pub(crate) fn was_streamed(&self) -> bool {
         self.next_stream_id.load(Ordering::Relaxed) > 0
+    }
+
+    pub(crate) fn only_windows(&self) -> bool {
+        self.only_windows.load(Ordering::Relaxed)
     }
 
     /// The pieces to download after all others, sorted.
@@ -506,6 +512,27 @@ impl ManagedTorrent {
             wanted_last.insert(file_id, WantedLast { pieces, until });
         }
         Ok(count)
+    }
+
+    /// Download only what the open streams need next, and leave the bandwidth for the rest of
+    /// the files to other torrents. This lasts until it's turned off.
+    pub fn download_only_stream_windows(&self, only: bool) -> anyhow::Result<()> {
+        self.streams()?.only_windows.store(only, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether an open stream doesn't have everything yet that it needs next.
+    pub fn is_stream_waiting(&self) -> bool {
+        let Ok(streams) = self.streams() else {
+            return false;
+        };
+        let last = streams.wanted_last();
+        self.with_chunk_tracker(|ct| {
+            streams
+                .iter_next_pieces(ct.get_lengths(), &last)
+                .any(|piece| !ct.is_piece_have(piece))
+        })
+        .unwrap_or(false)
     }
 
     pub async fn stream(self: Arc<Self>, file_id: usize) -> anyhow::Result<FileStream> {

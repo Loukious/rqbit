@@ -418,3 +418,23 @@ async fn parts_wanted_last_are_replaced_and_expire() -> anyhow::Result<()> {
     fixture.session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_waits_until_its_window_is_there() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.write_content(&fixture.content);
+    let waiting = || fixture.handle.is_stream_waiting();
+    assert!(!waiting());
+    let stream = fixture.handle.clone().stream(0).await?;
+    assert!(waiting());
+    fixture.complete_piece(0);
+    assert!(waiting());
+    drop(stream);
+    assert!(!waiting());
+    let stream = fixture.handle.clone().stream(0).await?;
+    fixture.complete_piece(1);
+    assert!(!waiting());
+    drop(stream);
+    fixture.session.stop().await;
+    Ok(())
+}

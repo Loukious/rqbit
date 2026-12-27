@@ -1492,6 +1492,7 @@ impl PeerHandler {
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
                 let wanted_last = self.state.streams.wanted_last();
+                let no_files = FilePriorities::new();
                 let mut request = AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
@@ -1501,7 +1502,11 @@ impl PeerHandler {
                         .streams
                         .iter_next_pieces(&self.state.lengths, &wanted_last)
                         .take_while(|p| Some(*p) != before),
-                    file_priorities,
+                    file_priorities: if self.state.streams.only_windows() {
+                        &no_files
+                    } else {
+                        file_priorities
+                    },
                     file_infos: &self.state.metadata.file_infos,
                     wanted_last: &wanted_last,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
